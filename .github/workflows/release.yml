@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check and test with the pinned SwiftPM dependencies
+        run: |
+          xcrun swift --version
+          make check
+          make test
+      - name: Require a stable tag matching the Swift CLI
+        run: |
+          number='(0|[1-9][0-9]*)'
+          [[ "$GITHUB_REF_NAME" =~ ^v${number}\.${number}\.${number}$ ]]
+          [[ "$(.build/debug/computer-decisions --version)" == "computer-decisions ${GITHUB_REF_NAME#v}" ]]
+
+  build:
+    needs: test
+    environment: release
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.assets.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - name: Build and test the Apple Silicon release
+        run: |
+          [[ "$(uname -sm)" == 'Darwin arm64' ]]
+          make build
+          [[ "$(dist/computer-decisions --version)" == "computer-decisions ${GITHUB_REF_NAME#v}" ]]
+          bash scripts/test-package.sh
+      - name: Sign and notarize the Apple Silicon release
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: bash scripts/sign-macos.sh dist/computer-decisions
+      - name: Package the notarized binary without rebuilding
+        run: |
+          bash scripts/package-macos.sh
+          cmp dist/computer-decisions dist/release/computer-decisions-darwin-arm64
+          cmp dist/computer-decisions dist/mise/bin/computer-decisions
+          cd dist/release
+          shasum -a 256 --strict --check SHA256SUMS.txt
+      - name: Smoke-test the notarized release outside the checkout
+        run: |
+          cli="$GITHUB_WORKSPACE/dist/release/computer-decisions-darwin-arm64"
+          cd "$RUNNER_TEMP"
+          [[ "$("$cli" --version)" == "computer-decisions ${GITHUB_REF_NAME#v}" ]]
+          "$cli" inspect --help --json | jq -e '.command == "inspect" and .type == "help"'
+          "$cli" mcp --help
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          version: "2026.12.15"
+          install: false
+          cache: false
+          env: false
+          add_shims_to_path: false
+      - name: Test a clean GitHub backend install over loopback and the local Mise link
+        run: bash scripts/test-mise.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+      - id: assets
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    environment: release
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          path: release
+          digest-mismatch: error
+      - name: Publish only the verified assets on the original tag
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shasum -a 256 --strict --check SHA256SUMS.txt
+          [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            computer-decisions-darwin-arm64 \
+            computer-decisions-skill.tar.gz LICENSE THIRD-PARTY-NOTICES.txt SHA256SUMS.txt
